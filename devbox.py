@@ -7,11 +7,15 @@ from devbox_kmsg import kmsg
 
 # check file exists
 if not os.path.isfile('devbox.ini'):
+  if sys.argv[1:3] == ['config', 'check']:
+    kmsg('config_error', 'devbox.ini is missing. Run python3 devbox.py to generate it.', 'err')
+    exit(1)
   init_devbox_ini()
   exit(0)
 
 # devbox verbs and commands
 cmds = {
+  "config": {"check": ''},
   "image": {
     "info" : '',
     "create" : '',
@@ -96,4 +100,8 @@ except IndexError:
   exit(0)
 
 # run passed verb module (modules execute at import time)
-importlib.import_module('verb_' + verb)
+try:
+  importlib.import_module('verb_' + verb)
+except (RuntimeError, OSError) as exc:
+  kmsg('devbox_error', str(exc), 'err')
+  exit(1)

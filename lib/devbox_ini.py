@@ -13,30 +13,6 @@ def init_devbox_ini():
   # proxmox section
   config.add_section('proxmox')
 
-  # proxmox api endpoint
-  config.set('proxmox', '; domain or IP to access proxmox')
-  config.set('proxmox', 'prox_endpoint', '127.0.0.1')
-
-  # proxmox api port
-  config.set('proxmox', '; api port ( usually 8006 ) ')
-  config.set('proxmox', 'port', '8006')
-
-  # username
-  config.set('proxmox', '; username to connect with / owner of the API token')
-  config.set('proxmox', 'user', 'root@pam')
-
-  # api token name
-  config.set('proxmox', '; name of api token')
-  config.set('proxmox', 'token_name', 'devbox')
-
-  # api key
-  config.set('proxmox', '; text of api key')
-  config.set('proxmox', 'api_key', 'xxxxxxxxxxxxx')
-
-  # node to operate on
-  config.set('proxmox', '; the proxmox node that you will run devbox on - the image and all nodes are created on this host')
-  config.set('proxmox', 'node', 'proxmox')
-
   # storage on node
   config.set('proxmox', '; the proxmox storage to use for devbox - needs to be available on the proxmox node')
   config.set('proxmox', 'storage', 'local-lvm')
@@ -47,7 +23,7 @@ def init_devbox_ini():
 
   # upstream image
   config.set('devbox', '; the upstream cloud image used to create the devbox image')
-  config.set('devbox', 'cloud_image_url', 'https://cloud-images.ubuntu.com/minimal/daily/oracular/current/oracular-minimal-cloudimg-amd64.img')
+  config.set('devbox', 'cloud_image_url', 'https://cloud-images.ubuntu.com/minimal/releases/resolute/release/ubuntu-26.04-minimal-cloudimg-amd64.img')
 
   # disk size for devbox vms
   config.set('devbox', '; size of vm disk in Gib ')

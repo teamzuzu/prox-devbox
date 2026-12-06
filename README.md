@@ -16,11 +16,12 @@ A lightweight CLI (and TUI) for spinning up ephemeral Ubuntu development VMs on 
 
 | Requirement | Notes |
 |---|---|
-| Python 3.9+ | Runs on the machine that issues commands |
-| Proxmox VE 7+ | API access required |
-| Proxmox API token | `root@pam` or a dedicated user with VM.* privileges |
+| Python 3.9+ | Runs on the Proxmox node |
+| Proxmox VE | `qm` and `pvesh` must be available on the local node |
 | `virt-customize` | `apt install libguestfs-tools` on the Proxmox node |
-| `sudo` / `qm` access | For disk import and template conversion |
+| Root or non-interactive sudo | Required for `qm`, `pvesh`, and `virt-customize` |
+
+Run the CLI and TUI directly on the Proxmox node hosting the template and its linked clones.
 
 Install Python dependencies:
 
@@ -47,7 +48,19 @@ python3 devbox.py
 
 Edit `devbox.ini` — the key fields are described below.
 
-### 2. Create the base image
+### 2. Check the configuration
+
+```bash
+python3 devbox.py config check
+```
+
+The check validates the INI settings, local Proxmox access, storage, bridge or
+SDN vnet, and VM ID availability. If a template exists, it checks the boot disk
+against the configured storage and disk size. A free template ID is expected
+before the first image build. The command reads host state and exits with a
+nonzero status if a check fails.
+
+### 3. Create the base image
 
 Downloads the Ubuntu cloud image, installs `qemu-guest-agent`, and registers a Proxmox template:
 
@@ -57,7 +70,7 @@ python3 devbox.py image create
 
 This only needs to be run once (or when you want to refresh the base image).
 
-### 3. Create a devbox
+### 4. Create a devbox
 
 ```bash
 python3 devbox.py nodes create mydev
@@ -75,20 +88,17 @@ Generated automatically on first run. Edit before calling `image create`.
 
 | Key | Description | Example |
 |---|---|---|
-| `prox_endpoint` | Proxmox host (IP or hostname) | `192.168.0.10` |
-| `port` | API port | `8006` |
-| `user` | Proxmox user with API token | `root@pam` |
-| `token_name` | API token name | `devbox` |
-| `api_key` | API token value | `xxxxxxxx-xxxx-...` |
-| `node` | Proxmox node to create VMs on | `pve` |
+| `node` | Optional local node name check. Defaults to the current host’s short hostname | `pve` |
 | `storage` | Storage pool for VM disks | `local-lvm` |
+
+Existing configurations can keep their `[proxmox]` section. The old `prox_endpoint`, `port`, `user`, `token_name`, and `api_key` fields are ignored and can be removed.
 
 ### `[devbox]`
 
 | Key | Description | Example |
 |---|---|---|
 | `dev_id` | Base Proxmox VM ID (must be > 100). The template gets this ID; nodes get `dev_id+1`, `dev_id+2`, … | `600` |
-| `cloud_image_url` | URL of the upstream Ubuntu cloud image | *(default: Ubuntu Oracular minimal)* |
+| `cloud_image_url` | URL of the upstream Ubuntu cloud image | *(default: Ubuntu 26.04 Resolute minimal)* |
 | `vm_cpu` | CPU cores per VM | `1` |
 | `vm_ram` | RAM in GB per VM | `2` |
 | `vm_disk` | Disk size in GB per VM | `20` |
@@ -125,6 +135,12 @@ Set `network_bridge = sdn/zone/vnet` and `network_mtu = 1450`.
 ```
 python3 devbox.py <verb> <command> [hostname]
 ```
+
+### Configuration commands
+
+| Command | Description |
+|---|---|
+| `config check` | Validate local configuration and Proxmox readiness |
 
 ### Image commands
 
@@ -195,8 +211,9 @@ prox-devbox/
 ├── devbox.ini.default # Config template for reference
 ├── requirements.txt
 └── lib/
-    ├── devbox_config.py   # Config loading, Proxmox connection, shared state
-    ├── devbox_proxmox.py  # Proxmox API wrappers (clone, destroy, exec, tasks)
+    ├── devbox_config.py   # Config loading, local discovery, shared state
+    ├── devbox_proxmox.py  # VM lifecycle and guest-agent operations
+    ├── devbox_pve.py      # Local qm and pvesh command runner
     ├── devbox_ini.py      # Generates the default devbox.ini
     ├── devbox_kmsg.py     # Coloured log output helper
     ├── verb_image.py      # Implements `image` commands

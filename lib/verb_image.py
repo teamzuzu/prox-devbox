@@ -1,10 +1,35 @@
 #!/usr/bin/env python3
 
+from datetime import datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlsplit
+
+import requests
+
 # functions
 from devbox_config import *
 
 # proxmox functions
-from devbox_proxmox import prox_task, prox_destroy
+from devbox_proxmox import prox_destroy
+from devbox_pve import pve_run
+
+def download_image(url, destination):
+  partial = None
+  try:
+    with requests.get(url, stream=True, timeout=(10, 60)) as response:
+      response.raise_for_status()
+      with NamedTemporaryFile(dir=destination.parent, suffix='.part', delete=False) as output:
+        partial = Path(output.name)
+        for chunk in response.iter_content(chunk_size=1024 * 1024):
+          output.write(chunk)
+    partial.replace(destination)
+  except (requests.RequestException, OSError) as exc:
+    raise RuntimeError(f'unable to download image: {exc}') from exc
+  finally:
+    if partial is not None:
+      partial.unlink(missing_ok=True)
+
 
 # define command
 cmd = sys.argv[2]
@@ -13,76 +38,59 @@ kname = 'image_'
 # create image
 if cmd == 'create':
 
-  # get image name from url
-  cloud_image = cloud_image_url.split('/')[-1]
+  cloud_image = urlsplit(cloud_image_url).path.rsplit('/', 1)[-1]
+  if cloud_image in ('', '.', '..'):
+    raise RuntimeError('cloud_image_url must include an image filename')
   kmsg(f'{kname}create', f'{cloud_image} {storage}/{dev_id}', 'sys')
-
-  # check if image already exists and remove it
-  if os.path.isfile(cloud_image):
-    kmsg('image_check', f'{cloud_image} already exists - removing', 'sys')
-    try:
-      os.remove(cloud_image)
-      if os.path.isfile(cloud_image):
-        kmsg(f'{kname}check', f'{cloud_image} still exists after removal', 'err')
-        exit(1)
-    except OSError as e:
-      kmsg(f'{kname}check', f'{cloud_image} cannot delete: {e}', 'err')
-      exit(1)
-
-  # download cloud image
-  try:
-    kmsg(f'{kname}wget', f'{cloud_image_url}')
-    wget.download(cloud_image_url)
-    print()
-  except Exception as e:
-    kmsg(f'{kname}check', f'unable to download {cloud_image_url}: {e}', 'err')
-    exit(1)
+  kmsg(f'{kname}download', f'downloading {cloud_image}')
+  download_image(cloud_image_url, Path(cloud_image))
 
   # install qemu-guest-agent into the image
   kmsg(f'{kname}virt-customize', 'configuring image')
-  virtc_cmd = f'sudo virt-customize -a {cloud_image} --install qemu-guest-agent'
-  local_os_process(virtc_cmd)
+  pve_run(['virt-customize', '-a', cloud_image, '--install', 'qemu-guest-agent'])
 
-  # define image desc
-  img_ts = str(datetime.now())
-  image_desc = f'devbox {img_ts}'
+  image_desc = f'devbox {datetime.now()}'
 
-  # destroy existing template if it exists
-  try:
+  if dev_id in occupied_vmids:
+    if dev_id not in vms or not template_config().get('template'):
+      raise RuntimeError(f'VM ID {dev_id} is occupied by a resource other than the local template')
     prox_destroy(dev_id)
-  except Exception:
-    pass
 
-  # create new template vm
-  prox_task(prox.nodes(node).qemu.post(
-    vmid=dev_id,
-    cores=1,
-    memory=1024,
-    bios='ovmf',
-    efidisk0=f'{storage}:0',
-    machine='q35',
-    cpu='cputype=x86-64-v3',
-    scsihw='virtio-scsi-single',
-    name='devboximg',
-    ostype='l26',
-    scsi2=f'{storage}:cloudinit',
-    serial0='socket',
-    agent='enabled=true',
-    hotplug=0,
-    ciupgrade=0,
-    description=image_desc,
-    ciuser=cloudinituser,
-    cipassword=cloudinitpass,
-    sshkeys=cloudinitsshkey,
-  ))
+  # qm reads the SSH public keys from a file.
+  with NamedTemporaryFile(mode='w', encoding='utf-8') as sshkeys:
+    sshkeys.write(cloudinitsshkey + '\n')
+    sshkeys.flush()
+    pve_run([
+      'qm', 'create', dev_id,
+      '--cores', 1,
+      '--memory', 1024,
+      '--bios', 'ovmf',
+      '--efidisk0', f'{storage}:0',
+      '--machine', 'q35',
+      '--cpu', 'cputype=x86-64-v3',
+      '--scsihw', 'virtio-scsi-single',
+      '--name', 'devboximg',
+      '--ostype', 'l26',
+      '--scsi2', f'{storage}:cloudinit',
+      '--serial0', 'socket',
+      '--agent', 'enabled=true',
+      '--hotplug', 0,
+      '--ciupgrade', 0,
+      '--description', image_desc,
+      '--ciuser', cloudinituser,
+      '--cipassword', cloudinitpass,
+      '--sshkeys', sshkeys.name,
+    ])
 
-  # import disk - requires full path for import-from
-  import_cmd = f'sudo qm set {dev_id} --scsi0 {storage}:0,import-from={os.getcwd()}/{cloud_image},iothread=true,aio=io_uring && mv {cloud_image} {cloud_image}.patched'
-  local_os_process(import_cmd)
-
-  # convert to template
-  prox_task(prox.nodes(node).qemu(dev_id).template.post())
-  prox_task(prox.nodes(node).qemu(dev_id).config.post(template=1))
+  try:
+    disk = f'{storage}:0,import-from={os.path.abspath(cloud_image)},iothread=true,aio=io_uring'
+    pve_run(['qm', 'set', dev_id, '--scsi0', disk])
+    pve_run(['qm', 'template', dev_id])
+  except RuntimeError:
+    # This invocation created the VM, so clear it for the next attempt.
+    prox_destroy(dev_id)
+    raise
+  os.replace(cloud_image, cloud_image + '.patched')
   kmsg(f'{kname}qm-import', 'done')
 
 # image info
@@ -91,5 +99,5 @@ if cmd == 'info':
 
 # destroy image
 if cmd == 'destroy':
-  kmsg(f'{kname}destroy', f'{devbox_img()}/{cloud_image_desc}', 'sys')
+  kmsg(f'{kname}destroy', f'{devbox_image_name}/{cloud_image_desc}', 'sys')
   prox_destroy(dev_id)

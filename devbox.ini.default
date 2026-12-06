@@ -1,23 +1,11 @@
 [proxmox]
-; domain or ip to access proxmox
-prox_endpoint = 127.0.0.1
-; api port ( usually 8006 ) 
-port = 8006
-; username to connect with / owner of the api token
-user = root@pam
-; name of api token
-token_name = devbox
-; text of api key
-api_key = xxxxxxxxxxxxx
-; the proxmox node that you will run devbox on - the image and all nodes are created on this host
-node = proxmox
 ; the proxmox storage to use for devbox - needs to be available on the proxmox node
 storage = local-lvm
 
 [devbox]
 dev_id = 123
 ; the upstream cloud image used to create the devbox image
-cloud_image_url = https://cloud-images.ubuntu.com/minimal/daily/oracular/current/oracular-minimal-cloudimg-amd64.img
+cloud_image_url = https://cloud-images.ubuntu.com/minimal/releases/resolute/release/ubuntu-26.04-minimal-cloudimg-amd64.img
 ; size of vm disk in gib 
 vm_disk = 20
 ; number of cpu cores 

@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 
+import subprocess
+
 # functions
 from devbox_config import *
-from devbox_proxmox import *
+from devbox_proxmox import clone, prox_destroy
+from devbox_pve import pve_run
 
 # passed command
 cmd = sys.argv[2]
@@ -23,13 +26,13 @@ if cmd not in ['create', 'info']:
   for vmid in vms:
 
     # if passed arg matches vmname
-    if hostname == vmnames[vmid]:
+    if vmid != dev_id and hostname == vmnames[vmid]:
       kmsg(kname, hostname)
 
       # terminal
       if cmd == 'terminal':
         kmsg('node_terminal', f'u/p: {cloudinituser} / {cloudinitpass}', 'sys')
-        subprocess.run(['sudo', 'qm', 'terminal', str(vmid)])
+        pve_run(['qm', 'terminal', vmid], interactive=True)
         exit(0)
 
       # ssh command
@@ -52,7 +55,7 @@ if cmd not in ['create', 'info']:
 
       # reboot
       if cmd == 'reboot':
-        subprocess.Popen(['sudo', 'qm', 'reboot', str(vmid)])
+        pve_run(['qm', 'reboot', vmid])
         exit(0)
 
   # vm not found
@@ -61,12 +64,11 @@ if cmd not in ['create', 'info']:
 # create utility node
 if cmd == 'create':
 
-  # work out next highest available id
-  node_id = int(max(vms) + 1)
-
-  # check to see if already exists
   if hostname not in vmnames.values():
-    node_id = int(max(vms) + 1)
+    node_id = next((vid for vid in range(dev_id + 1, dev_id + 10)
+                    if vid not in occupied_vmids), None)
+    if node_id is None:
+      raise RuntimeError('all devbox VM IDs are in use')
     kmsg(kname, f'creating node {node_id}/{hostname}', 'sys')
     clone(node_id, hostname)
   else:

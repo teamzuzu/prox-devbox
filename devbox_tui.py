@@ -48,38 +48,28 @@ def _has_cfg() -> bool:
 
 
 def _node_rows() -> list[tuple[str, str, str, str]]:
-    """Fresh (vmid, hostname, ip/mask, node) rows from the Proxmox API."""
+    """Fresh (vmid, hostname, ip/mask, node) rows for local devboxes."""
     if not _has_cfg():
         return []
     try:
         rows = []
-        for vm in _cfg.prox.cluster.resources.get(type='vm'):
-            vid = int(vm.get('vmid'))
-            if _cfg.dev_id <= vid < (_cfg.dev_id + 10) and vid != _cfg.dev_id:
+        for vm in _cfg.local_devboxes(_cfg.cluster_vms()):
+            vid = int(vm['vmid'])
+            if vid != _cfg.dev_id:
                 rows.append((
                     str(vid),
                     vm.get('name', ''),
                     f"{_cfg.vmip(vid)}/{_cfg.network_mask}",
-                    vm.get('node', ''),
+                    vm['node'],
                 ))
-        return sorted(rows, key=lambda r: int(r[0]))
-    except Exception:
+        return sorted(rows, key=lambda row: int(row[0]))
+    except RuntimeError:
         return []
 
 
 def _node_list() -> list[tuple[int, str, str]]:
     """Fresh (vmid, hostname, ip/mask) list for the node picker modal."""
-    if not _has_cfg():
-        return []
-    try:
-        result = []
-        for vm in _cfg.prox.cluster.resources.get(type='vm'):
-            vid = int(vm.get('vmid'))
-            if _cfg.dev_id <= vid < (_cfg.dev_id + 10) and vid != _cfg.dev_id:
-                result.append((vid, vm.get('name', ''), f"{_cfg.vmip(vid)}/{_cfg.network_mask}"))
-        return sorted(result)
-    except Exception:
-        return []
+    return [(int(vmid), name, address) for vmid, name, address, _ in _node_rows()]
 
 
 def _image_info() -> tuple[str, str]:
@@ -87,10 +77,11 @@ def _image_info() -> tuple[str, str]:
     if not _has_cfg():
         return ('', '')
     try:
-        name = _cfg.devbox_img()
-        if not name:
+        volume = _cfg.devbox_volume()
+        if not volume:
             return ('no image — run  Image › Create', '')
-        tpl  = _cfg.prox.nodes(_cfg.node).qemu(_cfg.dev_id).config.get()
+        tpl = _cfg.template_config()
+        name = volume['volid']
         desc = tpl.get('description', '')
         return (desc, f"{name}  ({_cfg.storage_type})")
     except Exception:
