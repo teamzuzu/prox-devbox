@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 
 # generate the default devbox.ini
-def init_devbox_ini():
+def init_devbox_ini(path):
 
   # import config parser
   from configparser import ConfigParser
 
   # get config
   config = ConfigParser(allow_no_value=True)
-  config.read('devbox.ini')
 
   # proxmox section
   config.add_section('proxmox')
@@ -77,7 +76,8 @@ def init_devbox_ini():
 
   # write config
   # file should not already exist...
-  with open('devbox.ini', 'w') as cfile:
+  from os import open as os_open
+  with open(path, 'x', encoding='utf-8', opener=lambda p, flags: os_open(p, flags, 0o600)) as cfile:
     config.write(cfile)
   print('created devbox.ini please edit for your setup')
   return

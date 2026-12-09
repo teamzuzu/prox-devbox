@@ -1,30 +1,26 @@
 """Read-only configuration and Proxmox readiness checks."""
 
-from devbox_config import (
-  dev_id, devbox_volume, network_bridge, node, occupied_vmids, storage,
-  template_config, vm_disk, vms,
-)
+from devbox_config import check_host, check_host_tools, check_template_disk, cluster_vms, local_candidates, require_owned
 from devbox_kmsg import kmsg
 
-kmsg('config_host', f'local Proxmox access on {node} passed')
-kmsg('config_storage', f'{storage} passed')
-kmsg('config_network', f'{network_bridge} passed')
 
-if dev_id not in occupied_vmids:
-  kmsg('config_image', f'VM ID {dev_id} is free. Run python3 devbox.py image create when ready.')
-else:
-  if dev_id not in vms:
-    raise RuntimeError(f'template VM ID {dev_id} is already in use by another cluster resource')
-  template = template_config()
-  if not template.get('template'):
-    raise RuntimeError(f'VM ID {dev_id} belongs to a VM that is not a template')
-  volume = devbox_volume(template)
-  if not volume:
-    raise RuntimeError(f'template {dev_id} has no scsi0 disk on storage "{storage}"')
-  if volume['size'] > vm_disk * 1024**3:
-    raise RuntimeError(f'template disk exceeds the configured vm_disk of {vm_disk} GiB')
-  kmsg('config_image', f'template {dev_id} and its boot disk passed')
+def run(cfg, args):
+  check_host_tools()
+  check_host(cfg)
+  kmsg('config_host', f'local Proxmox access on {cfg.node} passed')
+  kmsg('config_storage', f'{cfg.storage} passed')
+  kmsg('config_network', f'{cfg.network_bridge} passed')
 
-free_ids = sum(vid not in occupied_vmids for vid in range(dev_id + 1, dev_id + 10))
-kmsg('config_vmids', f'{free_ids} of 9 devbox VM IDs available')
-kmsg('config_check', 'passed')
+  resources = cluster_vms()
+  occupied = {int(vm['vmid']) for vm in resources}
+  if cfg.dev_id not in occupied:
+    kmsg('config_image', f'VM ID {cfg.dev_id} is free. Run python3 devbox.py image create when ready.')
+  else:
+    if not any(int(vm['vmid']) == cfg.dev_id for vm in local_candidates(cfg, resources)):
+      raise RuntimeError(f'template VM ID {cfg.dev_id} is already in use by another cluster resource')
+    template = require_owned(cfg, cfg.dev_id, template=True)
+    check_template_disk(cfg, template)
+    kmsg('config_image', f'template {cfg.dev_id} and its boot disk passed')
+  free_ids = sum(vid not in occupied for vid in range(cfg.dev_id + 1, cfg.dev_id + 10))
+  kmsg('config_vmids', f'{free_ids} of 9 devbox VM IDs available')
+  kmsg('config_check', 'passed')
