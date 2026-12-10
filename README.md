@@ -180,33 +180,17 @@ An interactive terminal UI is available as an alternative to the CLI:
 python3 devbox_tui.py
 ```
 
-Requires `textual>=0.50.0` (included in `requirements.txt`).
+Requires Textual (included in `requirements.txt`).
 
-```
-┌─ devbox ─ Proxmox DevBox Manager ─────────────────────────────────────────┐
-│ ┌── Image ───┐  ┌── Cluster Nodes ──────────────────┐ ┌── Image ─────────┐│
-│ │ Create     │  │ VMID  Hostname  IP / Mask   Node  │ │ devbox 2024-...  ││
-│ │ Info       │  │ 601   dev1      .161/24     pve   │ │ local-lvm/vm-600 ││
-│ │ Destroy    │  │ 602   dev2      .162/24     pve   │ └──────────────────┘│
-│ ├── Nodes ───┤  └──────────────────────────────────-┘                     │
-│ │ Create     │  ┌── Log ───────────────────────────────────────────────── ┐│
-│ │ Info       │  │ $ devbox nodes create dev3                              ││
-│ │ SSH        │  │ proxmox:clone: dev3 192.168.0.163/24 1c/2G ram 20G disk ││
-│ │ Terminal   │  │ ...                                                     ││
-│ │ Reboot     │  └─────────────────────────────────────────────────────────┘│
-│ │ Destroy    │                                                              │
-│ ├────────────┤                                                              │
-│ │ ⟳ Refresh  │                                                              │
-└─┴────────────┴──────────────────────────────────────────────────────────── ┘
-  r Refresh    ctrl+l Clear log    q Quit
-```
+The VM table opens focused. Use ↑/↓ to highlight a VM, then **Enter** or **S**
+for SSH, or **T** for its serial console. **N** opens the new VM form, **Esc**
+cancels a dialog, and **R** refreshes without losing your selected VM.
+Reboot and Destroy act on the highlighted VM and ask for confirmation.
 
-**Features:**
-- Live VM table refreshed automatically after every create/destroy
-- Node picker modal for operations that require a hostname (SSH, terminal, reboot, destroy)
-- Hostname input modal for creating new nodes
-- Command output streamed in real time with colours preserved
-- SSH and terminal sessions suspend the TUI and restore it cleanly on exit
+The table shows local VMs in the configured range, including VMs not yet
+managed by devbox; listing them does not grant access to the VM actions.
+The layout compacts in smaller terminals, and the log streams CLI output
+while refreshes and VM operations run in the background.
 
 ---
 
