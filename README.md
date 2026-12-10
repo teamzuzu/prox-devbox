@@ -68,7 +68,7 @@ Downloads the Ubuntu cloud image, installs `qemu-guest-agent`, and registers a P
 python3 devbox.py image create
 ```
 
-This only needs to be run once. It refuses to overwrite an occupied VMID, including an existing template. To rebuild at the same VMID, first retire or move off any linked clones, then explicitly destroy the owned template before creating a new one. Proxmox will not delete a template while linked clones depend on it.
+Run the same command again to refresh the devbox template at the same VMID. It prepares the new cloud image before replacing the old template, and recognises templates made before ownership tags were added. It will not overwrite a regular VM or unrelated template. If Proxmox refuses removal because linked clones depend on the template, the refresh stops without replacing it. This is a rebuild, not an atomic swap: back up the current template first if you need to recover it after a failed import.
 
 ### 4. Create a devbox
 
