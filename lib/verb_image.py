@@ -2,17 +2,17 @@
 
 from datetime import datetime
 from pathlib import Path
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 from urllib.parse import urlsplit
+from uuid import uuid4
 
 import requests
 
-# functions
-from devbox_config import *
-
-# proxmox functions
-from devbox_proxmox import prox_destroy
+from devbox_config import check_host, check_template_disk, cluster_vms, devbox_volume, local_candidates, require_owned
+from devbox_kmsg import kmsg
+from devbox_proxmox import adopt, destroy_owned, rollback_created
 from devbox_pve import pve_run
+
 
 def download_image(url, destination):
   partial = None
@@ -31,73 +31,67 @@ def download_image(url, destination):
       partial.unlink(missing_ok=True)
 
 
-# define command
-cmd = sys.argv[2]
-kname = 'image_'
+def create(cfg):
+  if any(int(vm['vmid']) == cfg.dev_id for vm in cluster_vms()):
+    raise RuntimeError(f'VM ID {cfg.dev_id} is already in use; image create does not replace existing VMs')
+  check_host(cfg)
+  filename = urlsplit(cfg.cloud_image_url).path.rsplit('/', 1)[-1]
+  marker = f'devbox {datetime.now().isoformat(timespec="seconds")} ({uuid4().hex})'
+  with TemporaryDirectory(prefix='prox-devbox-image-') as directory:
+    # A privately owned staging directory prevents overlapping builds clobbering each other.
+    image = Path(directory) / filename
+    kmsg('image_download', f'downloading {filename}')
+    download_image(cfg.cloud_image_url, image)
+    pve_run(['virt-customize', '-a', image, '--install', 'qemu-guest-agent'])
+    if any(int(vm['vmid']) == cfg.dev_id for vm in cluster_vms()):
+      raise RuntimeError(f'VM ID {cfg.dev_id} became occupied during image preparation')
+    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=directory) as sshkeys:
+      sshkeys.write(cfg.cloudinitsshkey + '\n')
+      sshkeys.flush()
+      pve_run([
+        'qm', 'create', cfg.dev_id,
+        '--cores', 1,
+        '--memory', 1024,
+        '--bios', 'ovmf',
+        '--efidisk0', f'{cfg.storage}:0',
+        '--machine', 'q35',
+        '--cpu', 'cputype=x86-64-v3',
+        '--scsihw', 'virtio-scsi-single',
+        '--name', 'devboximg',
+        '--ostype', 'l26',
+        '--scsi2', f'{cfg.storage}:cloudinit',
+        '--serial0', 'socket',
+        '--agent', 'enabled=true',
+        '--hotplug', 0,
+        '--ciupgrade', 0,
+        '--description', marker,
+        '--tags', cfg.ownership_tag(template=True),
+        '--ciuser', cfg.cloudinituser,
+        '--cipassword', cfg.cloudinitpass,
+        '--sshkeys', sshkeys.name,
+      ])
+    try:
+      disk = f'{cfg.storage}:0,import-from={image},iothread=true,aio=io_uring'
+      pve_run(['qm', 'set', cfg.dev_id, '--scsi0', disk])
+      pve_run(['qm', 'template', cfg.dev_id])
+    except RuntimeError as exc:
+      rollback_created(cfg, cfg.dev_id, marker, exc)
+  kmsg('image_qm-import', 'done')
 
-# create image
-if cmd == 'create':
 
-  cloud_image = urlsplit(cloud_image_url).path.rsplit('/', 1)[-1]
-  if cloud_image in ('', '.', '..'):
-    raise RuntimeError('cloud_image_url must include an image filename')
-  kmsg(f'{kname}create', f'{cloud_image} {storage}/{dev_id}', 'sys')
-  kmsg(f'{kname}download', f'downloading {cloud_image}')
-  download_image(cloud_image_url, Path(cloud_image))
-
-  # install qemu-guest-agent into the image
-  kmsg(f'{kname}virt-customize', 'configuring image')
-  pve_run(['virt-customize', '-a', cloud_image, '--install', 'qemu-guest-agent'])
-
-  image_desc = f'devbox {datetime.now()}'
-
-  if dev_id in occupied_vmids:
-    if dev_id not in vms or not template_config().get('template'):
-      raise RuntimeError(f'VM ID {dev_id} is occupied by a resource other than the local template')
-    prox_destroy(dev_id)
-
-  # qm reads the SSH public keys from a file.
-  with NamedTemporaryFile(mode='w', encoding='utf-8') as sshkeys:
-    sshkeys.write(cloudinitsshkey + '\n')
-    sshkeys.flush()
-    pve_run([
-      'qm', 'create', dev_id,
-      '--cores', 1,
-      '--memory', 1024,
-      '--bios', 'ovmf',
-      '--efidisk0', f'{storage}:0',
-      '--machine', 'q35',
-      '--cpu', 'cputype=x86-64-v3',
-      '--scsihw', 'virtio-scsi-single',
-      '--name', 'devboximg',
-      '--ostype', 'l26',
-      '--scsi2', f'{storage}:cloudinit',
-      '--serial0', 'socket',
-      '--agent', 'enabled=true',
-      '--hotplug', 0,
-      '--ciupgrade', 0,
-      '--description', image_desc,
-      '--ciuser', cloudinituser,
-      '--cipassword', cloudinitpass,
-      '--sshkeys', sshkeys.name,
-    ])
-
-  try:
-    disk = f'{storage}:0,import-from={os.path.abspath(cloud_image)},iothread=true,aio=io_uring'
-    pve_run(['qm', 'set', dev_id, '--scsi0', disk])
-    pve_run(['qm', 'template', dev_id])
-  except RuntimeError:
-    # This invocation created the VM, so clear it for the next attempt.
-    prox_destroy(dev_id)
-    raise
-  os.replace(cloud_image, cloud_image + '.patched')
-  kmsg(f'{kname}qm-import', 'done')
-
-# image info
-if cmd == 'info':
-  image_info()
-
-# destroy image
-if cmd == 'destroy':
-  kmsg(f'{kname}destroy', f'{devbox_image_name}/{cloud_image_desc}', 'sys')
-  prox_destroy(dev_id)
+def run(cfg, args):
+  if args.command == 'create':
+    create(cfg)
+  elif args.command == 'adopt':
+    if not any(int(vm['vmid']) == cfg.dev_id for vm in local_candidates(cfg, cluster_vms())):
+      raise RuntimeError(f'VM {cfg.dev_id} is not a local QEMU template')
+    adopt(cfg, cfg.dev_id, template=True, verify=lambda template: check_template_disk(cfg, template))
+  elif args.command == 'destroy':
+    if args.vmid is not None and args.vmid != cfg.dev_id:
+      raise RuntimeError('configured template VMID changed since confirmation')
+    destroy_owned(cfg, cfg.dev_id, template=True)
+    kmsg('image_destroy', f'removed template {cfg.dev_id}')
+  elif args.command == 'info':
+    template = require_owned(cfg, cfg.dev_id, template=True)
+    kmsg('image_desc', template.get('description', ''))
+    kmsg('image_storage', devbox_volume(cfg, template)['volid'])

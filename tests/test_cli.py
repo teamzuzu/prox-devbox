@@ -1,0 +1,171 @@
+import tempfile
+import unittest
+from argparse import Namespace
+from base64 import b64encode
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+from pathlib import Path
+from unittest.mock import patch
+
+import devbox
+from devbox_config import load_settings
+
+
+class DevboxCLI(unittest.TestCase):
+  def setUp(self):
+    directory = tempfile.TemporaryDirectory()
+    self.addCleanup(directory.cleanup)
+    config = Path(directory.name) / 'devbox.ini'
+    sample = (Path(__file__).resolve().parents[1] / 'devbox.ini.default').read_text()
+    algorithm = b'ssh-ed25519'
+    blob = len(algorithm).to_bytes(4, 'big') + algorithm + (32).to_bytes(4, 'big') + bytes(32)
+    sample = sample.replace('ssh-rsa cioieocieo', 'ssh-ed25519 ' + b64encode(blob).decode())
+    sample = sample.replace('cloudinitpass = admin', 'cloudinitpass = example%value')
+    config.write_text(sample, encoding='utf-8')
+    self.cfg = load_settings(config)
+    for patcher in (patch.object(devbox, 'CONFIG_PATH', config),
+                    patch.object(devbox, 'load_settings', return_value=self.cfg),
+                    patch('devbox_config.pvesh_get', side_effect=self.pvesh_get),
+                    patch('devbox_proxmox.pve_run', side_effect=self.qm),
+                    patch('verb_nodes.pve_run', side_effect=self.qm)):
+      patcher.start()
+      self.addCleanup(patcher.stop)
+
+    self.base = self.cfg.dev_id
+    self.vmid = self.base + 1
+    self.vms = {}
+    self.calls = []
+    self.fail = None
+    self.replacement_on_failure = False
+    self.ssh_rc = 255
+
+  def owned_template(self):
+    self.vms[self.base] = {
+      'name': 'devboximg', 'template': 1, 'tags': self.cfg.ownership_tag(template=True),
+      'scsi0': 'local-lvm:disk,discard=on', 'digest': '1234',
+    }
+
+  def add_node(self, *, managed=True):
+    self.vms[self.vmid] = {'name': 'example', 'digest': '5678'}
+    if managed:
+      self.vms[self.vmid]['tags'] = self.cfg.ownership_tag()
+
+  def pvesh_get(self, path, **params):
+    if path == '/cluster/resources':
+      return [dict(type='qemu', node=self.cfg.node, vmid=id_, name=vm['name'])
+              for id_, vm in self.vms.items()]
+    if path.endswith('/config'):
+      vmid = int(path.split('/')[-2])
+      if vmid not in self.vms:
+        raise RuntimeError('VM config is absent')
+      return dict(self.vms[vmid])
+    if path.endswith('/content'):
+      return [{'volid': 'local-lvm:disk', 'size': 1024**3}]
+    if path.endswith('/storage'):
+      return [{'storage': 'local-lvm', 'content': 'images'}]
+    if path.endswith('/network'):
+      return [{'iface': 'vmbr0'}]
+    raise AssertionError(path)
+
+  def qm(self, args, **kwargs):
+    _, command, vmid, *rest = args
+    self.calls.append((command, vmid, rest))
+    if command == self.fail:
+      if self.replacement_on_failure:
+        self.vms[vmid]['description'] = 'unrelated VM'
+      raise RuntimeError(f'mock {command} failure')
+    if command == 'clone':
+      self.vms[rest[0]] = {'name': rest[rest.index('--name') + 1],
+                            'description': rest[rest.index('--description') + 1] + '\n'}
+    if command == 'set' and '--tags' in rest:
+      self.vms[vmid]['tags'] = rest[rest.index('--tags') + 1]
+    if command == 'status':
+      return 'status: stopped'
+    if command == 'destroy':
+      del self.vms[vmid]
+    return ''
+
+  def cli(self, *args):
+    output = StringIO()
+    with redirect_stdout(output), redirect_stderr(output):
+      try:
+        code = devbox.main(list(args))
+      except SystemExit as exc:  # argparse syntax errors
+        code = exc.code
+    return code, output.getvalue()
+
+  def test_config_treats_percent_as_literal(self):
+    self.assertEqual(self.cfg.cloudinitpass, 'example%value')
+
+  def test_unmanaged_guest_cannot_be_destroyed(self):
+    self.add_node(managed=False)
+    self.assertEqual(self.cli('nodes', 'destroy', 'example')[0], 1)
+    self.assertEqual(self.calls, [])
+
+  def test_confirmation_is_bound_to_vmid(self):
+    self.add_node()
+    rc, message = self.cli('nodes', 'destroy', 'example', '--vmid', str(self.vmid + 1))
+    self.assertEqual(rc, 1)
+    self.assertIn('VMID changed', message)
+    self.assertEqual(self.calls, [])
+
+  def test_managed_guest_can_be_destroyed(self):
+    self.add_node()
+    self.assertEqual(self.cli('nodes', 'destroy', 'example', '--vmid', str(self.vmid))[0], 0)
+    self.assertNotIn(self.vmid, self.vms)
+
+  def test_explicit_adoption_preserves_tags(self):
+    self.add_node(managed=False)
+    self.vms[self.vmid]['tags'] = 'keep-me'
+    self.assertEqual(self.cli('nodes', 'adopt', str(self.vmid))[0], 0)
+    self.assertEqual(self.vms[self.vmid]['tags'], f'keep-me;{self.cfg.ownership_tag()}')
+    self.assertIn('--digest', self.calls[0][2])
+
+  def test_resize_failure_removes_the_new_clone(self):
+    self.owned_template()
+    self.fail = 'resize'
+    code, message = self.cli('nodes', 'create', 'example')
+    self.assertEqual(code, 1)
+    self.assertIn('new VM was removed', message)
+    self.assertNotIn(self.vmid, self.vms)
+    self.assertIn(self.base, self.vms)
+
+  def test_resize_failure_does_not_remove_a_different_guest(self):
+    self.owned_template()
+    self.fail = 'resize'
+    self.replacement_on_failure = True
+    code, message = self.cli('nodes', 'create', 'example')
+    self.assertEqual(code, 1)
+    self.assertIn('automatic cleanup did not complete', message)
+    self.assertIn(self.vmid, self.vms)
+    self.assertNotIn('destroy', [call[0] for call in self.calls])
+
+  def test_network_failure_keeps_a_started_clone(self):
+    self.owned_template()
+    with patch('devbox_proxmox.internet_check', side_effect=RuntimeError('offline')):
+      code, message = self.cli('nodes', 'create', 'example')
+    self.assertEqual(code, 1)
+    self.assertIn('was created and kept', message)
+    self.assertIn(self.vmid, self.vms)
+    self.assertIn('start', [call[0] for call in self.calls])
+
+  def test_ssh_propagates_exit_status(self):
+    self.add_node()
+    with patch('verb_nodes.subprocess.run', return_value=Namespace(returncode=self.ssh_rc)):
+      self.assertEqual(self.cli('nodes', 'ssh', 'example')[0], 255)
+
+  def test_existing_image_is_never_replaced_by_create(self):
+    self.owned_template()
+    with patch('verb_image.download_image') as download:
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 1)
+    self.assertIn('does not replace existing VMs', message)
+    self.assertEqual(self.calls, [])
+    download.assert_not_called()
+
+  def test_unimplemented_image_update_is_rejected(self):
+    self.assertEqual(self.cli('image', 'update')[0], 2)
+
+
+if __name__ == '__main__':
+  unittest.main()

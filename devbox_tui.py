@@ -4,6 +4,7 @@ devbox TUI — interactive terminal interface for devbox.
 Run from the project root:  python3 devbox_tui.py
 """
 
+import asyncio
 import os
 import signal
 import sys
@@ -12,7 +13,6 @@ import subprocess
 # ── path setup ────────────────────────────────────────────────────────────────
 _root = os.path.dirname(os.path.abspath(__file__))
 sys.path[0:0] = [os.path.join(_root, 'lib')]
-os.chdir(_root)  # devbox.ini and devbox.py live here
 
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -23,69 +23,39 @@ from textual.widgets import ListItem, ListView, RichLog, Static
 from textual import on, work
 from rich.text import Text
 
-# ── safe config import ────────────────────────────────────────────────────────
-# Fake argv so devbox_config skips the "image must exist" check on import.
-_saved_argv = sys.argv[:]
-sys.argv = ['devbox.py', 'image', 'create']
+from devbox_config import cluster_vms, devbox_volume, local_candidates, load_settings, managed_nodes, require_owned
+
 
 _cfg = None
-_cfg_error: str = ''
-
+_cfg_error = ''
 try:
-    import devbox_config as _cfg
-except SystemExit as _e:
-    _cfg_error = f'Configuration failed (exit {_e.code}) — edit devbox.ini and restart'
-except Exception as _e:
-    _cfg_error = str(_e)
-finally:
-    sys.argv = _saved_argv
+    _cfg = load_settings()
+except (RuntimeError, OSError) as exc:
+    _cfg_error = str(exc)
 
-
-# ── data helpers ──────────────────────────────────────────────────────────────
 
 def _has_cfg() -> bool:
     return _cfg is not None
 
 
 def _node_rows() -> list[tuple[str, str, str, str]]:
-    """Fresh (vmid, hostname, ip/mask, node) rows for local devboxes."""
     if not _has_cfg():
         return []
-    try:
-        rows = []
-        for vm in _cfg.local_devboxes(_cfg.cluster_vms()):
-            vid = int(vm['vmid'])
-            if vid != _cfg.dev_id:
-                rows.append((
-                    str(vid),
-                    vm.get('name', ''),
-                    f"{_cfg.vmip(vid)}/{_cfg.network_mask}",
-                    vm['node'],
-                ))
-        return sorted(rows, key=lambda row: int(row[0]))
-    except RuntimeError:
-        return []
+    return [(str(vid), name, f"{_cfg.vmip(vid)}/{_cfg.network_mask}", _cfg.node)
+            for vid, name in sorted(managed_nodes(_cfg, cluster_vms()))]
 
 
 def _node_list() -> list[tuple[int, str, str]]:
-    """Fresh (vmid, hostname, ip/mask) list for the node picker modal."""
     return [(int(vmid), name, address) for vmid, name, address, _ in _node_rows()]
 
 
 def _image_info() -> tuple[str, str]:
-    """Return (description, storage_line) for the image panel."""
     if not _has_cfg():
         return ('', '')
-    try:
-        volume = _cfg.devbox_volume()
-        if not volume:
-            return ('no image — run  Image › Create', '')
-        tpl = _cfg.template_config()
-        name = volume['volid']
-        desc = tpl.get('description', '')
-        return (desc, f"{name}  ({_cfg.storage_type})")
-    except Exception:
-        return ('', '')
+    if not any(int(vm['vmid']) == _cfg.dev_id for vm in local_candidates(_cfg, cluster_vms())):
+        return ('no image — run Image › Create', '')
+    template = require_owned(_cfg, _cfg.dev_id, template=True)
+    return (template.get('description', ''), devbox_volume(_cfg, template)['volid'])
 
 
 # ── modals ────────────────────────────────────────────────────────────────────
@@ -136,11 +106,36 @@ class NodePickerModal(ModalScreen):
     def selected(self, event: ListView.Selected) -> None:
         vid  = int(event.item.id.split("-", 1)[1])
         name = next(n for v, n, _ in self._node_data if v == vid)
-        self.dismiss(name)
+        self.dismiss((vid, name))
 
     @on(Button.Pressed, "#picker-cancel")
     def cancel(self) -> None:
         self.dismiss(None)
+
+
+class ConfirmDestroyModal(ModalScreen):
+    DEFAULT_CSS = """
+    ConfirmDestroyModal { align: center middle; }
+    ConfirmDestroyModal > Vertical { width: 64; height: auto; border: thick $error; padding: 1 2; }
+    """
+
+    def __init__(self, target: str) -> None:
+        super().__init__()
+        self._target = target
+
+    def compose(self) -> ComposeResult:
+        with Vertical():
+            yield Label(Text(f"Delete {self._target}? This cannot be undone."))
+            yield Button("Cancel", id="cancel-destroy")
+            yield Button("Delete permanently", id="confirm-destroy", variant="error")
+
+    @on(Button.Pressed, "#cancel-destroy")
+    def cancel(self) -> None:
+        self.dismiss(False)
+
+    @on(Button.Pressed, "#confirm-destroy")
+    def confirm(self) -> None:
+        self.dismiss(True)
 
 
 class CreateNodeModal(ModalScreen):
@@ -355,14 +350,21 @@ class DevboxTUI(App):
 
     # ── background refresh ────────────────────────────────────────────────────
 
-    def _refresh_all(self) -> None:
-        self._refresh_table()
+    def _refresh_all(self, update_status: bool = True) -> None:
+        self._refresh_table(update_status)
         self._refresh_image()
 
     @work(thread=True)
-    def _refresh_table(self) -> None:
-        self.call_from_thread(self._status, "Refreshing…")
-        rows = _node_rows()
+    def _refresh_table(self, update_status: bool) -> None:
+        if update_status:
+            self.call_from_thread(self._status, "Refreshing…")
+        try:
+            rows = _node_rows()
+        except RuntimeError as exc:
+            self.call_from_thread(self._log, Text(f"Could not refresh nodes: {exc}", style="red"))
+            if update_status:
+                self.call_from_thread(self._status, "Node refresh failed", True)
+            return
 
         def _apply():
             t = self.query_one("#nodes-table", DataTable)
@@ -370,13 +372,18 @@ class DevboxTUI(App):
             for row in rows:
                 t.add_row(*row)
             n = len(rows)
-            self._status(f"Ready — {n} node{'s' if n != 1 else ''}")
+            if update_status:
+                self._status(f"Ready — {n} node{'s' if n != 1 else ''}")
 
         self.call_from_thread(_apply)
 
     @work(thread=True)
     def _refresh_image(self) -> None:
-        desc, store = _image_info()
+        try:
+            desc, store = _image_info()
+        except RuntimeError as exc:
+            desc, store = "Cannot read managed template", ""
+            self.call_from_thread(self._log, Text(str(exc), style="red"))
 
         def _apply():
             self.query_one("#image-desc",  Label).update(desc  or "[dim]no image[/dim]")
@@ -425,7 +432,7 @@ class DevboxTUI(App):
 
         # refresh status panels after any state-changing operation
         if len(args) > 1 and args[1] in ('create', 'destroy'):
-            self.call_from_thread(self._refresh_all)
+            self.call_from_thread(self._refresh_all, False)
 
     # ── interactive runner (SSH / terminal — suspends TUI) ────────────────────
 
@@ -473,7 +480,19 @@ class DevboxTUI(App):
 
     @on(Button.Pressed, "#img-destroy")
     def h_img_destroy(self) -> None:
-        self._run(['image', 'destroy'])
+        if _has_cfg():
+            self._flow_image_destroy()
+
+    @work
+    async def _flow_image_destroy(self) -> None:
+        try:
+            current = await asyncio.to_thread(require_owned, _cfg, _cfg.dev_id, template=True)
+        except RuntimeError as exc:
+            self._log(Text(str(exc), style="red"))
+            return
+        label = f"{current.get('name', 'template')} (VMID {_cfg.dev_id})"
+        if await self.push_screen_wait(ConfirmDestroyModal(label)):
+            self._run(['image', 'destroy', '--vmid', str(_cfg.dev_id)])
 
     @on(Button.Pressed, "#nd-info")
     def h_nd_info(self) -> None:
@@ -497,12 +516,17 @@ class DevboxTUI(App):
 
     @work
     async def _flow_ssh(self) -> None:
-        nodes = _node_list()
+        try:
+            nodes = await asyncio.to_thread(_node_list)
+        except RuntimeError as exc:
+            self._log(Text(str(exc), style="red"))
+            return
         if not nodes:
             self._log("[yellow]No nodes available[/]")
             return
-        hostname = await self.push_screen_wait(NodePickerModal("SSH to node", nodes))
-        if hostname:
+        selected = await self.push_screen_wait(NodePickerModal("SSH to node", nodes))
+        if selected:
+            vmid, hostname = selected
             self._run_interactive(['nodes', 'ssh', hostname])
 
     @on(Button.Pressed, "#nd-terminal")
@@ -511,12 +535,17 @@ class DevboxTUI(App):
 
     @work
     async def _flow_terminal(self) -> None:
-        nodes = _node_list()
+        try:
+            nodes = await asyncio.to_thread(_node_list)
+        except RuntimeError as exc:
+            self._log(Text(str(exc), style="red"))
+            return
         if not nodes:
             self._log("[yellow]No nodes available[/]")
             return
-        hostname = await self.push_screen_wait(NodePickerModal("Open terminal on node", nodes))
-        if hostname:
+        selected = await self.push_screen_wait(NodePickerModal("Open terminal on node", nodes))
+        if selected:
+            vmid, hostname = selected
             self._run_interactive(['nodes', 'terminal', hostname])
 
     @on(Button.Pressed, "#nd-reboot")
@@ -525,12 +554,17 @@ class DevboxTUI(App):
 
     @work
     async def _flow_reboot(self) -> None:
-        nodes = _node_list()
+        try:
+            nodes = await asyncio.to_thread(_node_list)
+        except RuntimeError as exc:
+            self._log(Text(str(exc), style="red"))
+            return
         if not nodes:
             self._log("[yellow]No nodes available[/]")
             return
-        hostname = await self.push_screen_wait(NodePickerModal("Reboot node", nodes))
-        if hostname:
+        selected = await self.push_screen_wait(NodePickerModal("Reboot node", nodes))
+        if selected:
+            vmid, hostname = selected
             self._run(['nodes', 'reboot', hostname])
 
     @on(Button.Pressed, "#nd-destroy")
@@ -539,13 +573,19 @@ class DevboxTUI(App):
 
     @work
     async def _flow_destroy(self) -> None:
-        nodes = _node_list()
+        try:
+            nodes = await asyncio.to_thread(_node_list)
+        except RuntimeError as exc:
+            self._log(Text(str(exc), style="red"))
+            return
         if not nodes:
             self._log("[yellow]No nodes available[/]")
             return
-        hostname = await self.push_screen_wait(NodePickerModal("Destroy node", nodes))
-        if hostname:
-            self._run(['nodes', 'destroy', hostname])
+        selected = await self.push_screen_wait(NodePickerModal("Destroy node", nodes))
+        if selected:
+            vmid, hostname = selected
+            if await self.push_screen_wait(ConfirmDestroyModal(f"{hostname} (VMID {vmid})")):
+                self._run(['nodes', 'destroy', hostname, '--vmid', str(vmid)])
 
     @on(Button.Pressed, "#btn-refresh")
     def h_refresh(self) -> None:

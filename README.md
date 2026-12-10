@@ -68,7 +68,7 @@ Downloads the Ubuntu cloud image, installs `qemu-guest-agent`, and registers a P
 python3 devbox.py image create
 ```
 
-This only needs to be run once (or when you want to refresh the base image).
+This only needs to be run once. It refuses to overwrite an occupied VMID, including an existing template. To rebuild at the same VMID, first retire or move off any linked clones, then explicitly destroy the owned template before creating a new one. Proxmox will not delete a template while linked clones depend on it.
 
 ### 4. Create a devbox
 
@@ -76,7 +76,7 @@ This only needs to be run once (or when you want to refresh the base image).
 python3 devbox.py nodes create mydev
 ```
 
-The VM is cloned, configured, started, and verified to have internet access before the command returns.
+The VM is cloned, configured, started, and checked for internet access. Failed provisioning attempts clean up only the VM created by that invocation; if the VM started and only the connectivity check failed, it is kept and the CLI reports its VMID.
 
 ---
 
@@ -148,7 +148,15 @@ python3 devbox.py <verb> <command> [hostname]
 |---|---|
 | `image create` | Download cloud image, customise it, register as Proxmox template |
 | `image info` | Show template description and storage details |
+| `image adopt` | Explicitly claim the existing local template at `dev_id` |
 | `image destroy` | Delete the template VM |
+
+### Adopting VMs from an older installation
+
+Existing VMs are no longer considered managed merely because their VMIDs match the configured range. Verify that the VMIDs belong to this installation in Proxmox before adopting them:
+
+    python3 devbox.py image adopt
+    python3 devbox.py nodes adopt 601
 
 ### Node commands
 
@@ -159,6 +167,7 @@ python3 devbox.py <verb> <command> [hostname]
 | `nodes ssh <hostname>` | Open an SSH session to the VM |
 | `nodes terminal <hostname>` | Open a serial console via `qm terminal` |
 | `nodes reboot <hostname>` | Reboot the VM |
+| `nodes adopt <vmid>` | Explicitly claim a local guest in the configured node range |
 | `nodes destroy <hostname>` | Power off and delete the VM |
 
 ---
@@ -219,3 +228,7 @@ prox-devbox/
     ├── verb_image.py      # Implements `image` commands
     └── verb_nodes.py      # Implements `nodes` commands
 ```
+
+## Tests
+
+Run `python3 -m unittest discover -s tests -v` after installing dependencies. The tests stub Proxmox, SSH and image downloads and can run off-host.
