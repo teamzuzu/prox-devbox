@@ -22,12 +22,16 @@ def run(cfg, args):
     adopt(cfg, args.vmid)
     return 0
 
-  nodes = list(managed_nodes(cfg, resources))
   if command == 'info':
-    for vmid, hostname in sorted(nodes):
-      kmsg(f'{vmid}_[{cfg.node}]-{hostname}', f'{cfg.vmip(vmid)}/{cfg.network_mask}')
+    candidates = sorted(local_candidates(cfg, resources), key=lambda vm: int(vm['vmid']))
+    for vm in candidates:
+      vmid = int(vm['vmid'])
+      if vmid != cfg.dev_id and not vm.get('template'):
+        hostname = vm.get('name', '')
+        kmsg(f'{vmid}_[{cfg.node}]-{hostname}', f'{cfg.vmip(vmid)}/{cfg.network_mask}')
     return 0
 
+  nodes = list(managed_nodes(cfg, resources))
   hostname = args.hostname
   matches = [vmid for vmid, name in nodes if name == hostname]
   if command == 'create':
