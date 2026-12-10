@@ -5,6 +5,8 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+from termcolor import colored
+
 sys.path.insert(0, str(Path(__file__).resolve().parent / 'lib'))
 from devbox_config import CONFIG_PATH, load_settings
 from devbox_ini import init_devbox_ini
@@ -21,11 +23,15 @@ COMMANDS = {
 HELP = ('-h', '--help')
 
 
+def menu_colour(text, colour, **kwargs):
+  return colored(text, colour, **kwargs) if sys.stdout.isatty() else text
+
+
 def verbs_help():
   kmsg('devbox_usage', '[verb] [command]')
-  print('verbs:')
+  print(menu_colour('verbs:', 'magenta', attrs=['bold']))
   for verb in COMMANDS:
-    print(f'- {verb}')
+    print(f'- {menu_colour(verb, "cyan")}')
 
 
 def command_hint(verb, command, *, show_options=False):
@@ -38,11 +44,12 @@ def command_hint(verb, command, *, show_options=False):
 
 def cmds_help(verb):
   kmsg(f'devbox_{verb}', '[command]')
-  print('commands:')
+  print(menu_colour('commands:', 'magenta', attrs=['bold']))
   for command, argument in COMMANDS[verb].items():
     if command == 'adopt':  # An explicit migration step documented in the README.
       continue
-    print(f'- {command} [{argument}]' if argument else f'- {command}')
+    name = menu_colour(command, 'cyan')
+    print(f'- {name} [{argument}]' if argument else f'- {name}')
 
 
 def main(argv=None):

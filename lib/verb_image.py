@@ -14,23 +14,31 @@ from devbox_config import (
   require_owned, tags, vm_config,
 )
 from devbox_kmsg import kmsg
+from devbox_progress import DownloadProgress
 from devbox_proxmox import adopt, destroy_owned, rollback_created
 from devbox_pve import pve_run
 
 
 def download_image(url, destination):
   partial = None
+  progress = None
+  complete = False
   try:
     with requests.get(url, stream=True, timeout=(10, 60)) as response:
       response.raise_for_status()
+      progress = DownloadProgress(response.headers)
       with NamedTemporaryFile(dir=destination.parent, suffix='.part', delete=False) as output:
         partial = Path(output.name)
         for chunk in response.iter_content(chunk_size=1024 * 1024):
           output.write(chunk)
+          progress.advance(len(chunk))
     partial.replace(destination)
+    complete = True
   except (requests.RequestException, OSError) as exc:
     raise RuntimeError(f'unable to download image: {exc}') from exc
   finally:
+    if progress is not None:
+      progress.finish(complete)
     if partial is not None:
       partial.unlink(missing_ok=True)
 
