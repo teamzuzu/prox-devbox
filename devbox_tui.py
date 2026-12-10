@@ -9,6 +9,7 @@ import os
 import signal
 import sys
 import subprocess
+from typing import NamedTuple
 
 # ── path setup ────────────────────────────────────────────────────────────────
 _root = os.path.dirname(os.path.abspath(__file__))
@@ -19,11 +20,11 @@ from textual.binding import Binding
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
 from textual.widgets import Button, DataTable, Footer, Header, Input, Label
-from textual.widgets import ListItem, ListView, RichLog, Static
+from textual.widgets import RichLog, Static
 from textual import on, work
 from rich.text import Text
 
-from devbox_config import cluster_vms, devbox_volume, local_candidates, load_settings, managed_nodes, require_owned
+from devbox_config import cluster_vms, devbox_volume, local_candidates, load_settings, require_owned
 
 
 _cfg = None
@@ -38,113 +39,80 @@ def _has_cfg() -> bool:
     return _cfg is not None
 
 
-def _node_rows() -> list[tuple[str, str, str, str]]:
-    if not _has_cfg():
-        return []
-    return [(str(vid), name, f"{_cfg.vmip(vid)}/{_cfg.network_mask}", _cfg.node)
-            for vid, name in sorted(managed_nodes(_cfg, cluster_vms()))]
+class NodeRow(NamedTuple):
+    vmid: int
+    name: str
+    address: str
+    state: str
 
 
-def _node_list() -> list[tuple[int, str, str]]:
-    return [(int(vmid), name, address) for vmid, name, address, _ in _node_rows()]
+def _node_rows(resources) -> list[NodeRow]:
+    # The table is read-only. The CLI still verifies ownership before actions.
+    return sorted(
+        NodeRow(int(vm["vmid"]), vm.get("name") or "", f"{_cfg.vmip(int(vm['vmid']))}/{_cfg.network_mask}",
+                vm.get("status") or "unknown")
+        for vm in local_candidates(_cfg, resources)
+        if int(vm["vmid"]) != _cfg.dev_id and not vm.get("template")
+    )
 
 
-def _image_info() -> tuple[str, str]:
-    if not _has_cfg():
-        return ('', '')
-    if not any(int(vm['vmid']) == _cfg.dev_id for vm in local_candidates(_cfg, cluster_vms())):
-        return ('no image — run Image › Create', '')
+def _image_info(resources) -> tuple[str, str]:
+    if not any(int(vm['vmid']) == _cfg.dev_id for vm in local_candidates(_cfg, resources)):
+        return ("No image", "")
     template = require_owned(_cfg, _cfg.dev_id, template=True)
     return (template.get('description', ''), devbox_volume(_cfg, template)['volid'])
 
 
-# ── modals ────────────────────────────────────────────────────────────────────
+class NodesTable(DataTable):
+    def action_select_cursor(self) -> None:
+        # DataTable also emits RowSelected on mouse clicks. Only Enter opens SSH.
+        self.app.action_ssh_selected()
 
-class NodePickerModal(ModalScreen):
-    """Select an existing node by hostname."""
 
+class CancelableModal(ModalScreen):
+    BINDINGS = [Binding("escape", "cancel", "Cancel")]
+
+    def action_cancel(self) -> None:
+        self.cancel()
+
+
+class ConfirmActionModal(CancelableModal):
     DEFAULT_CSS = """
-    NodePickerModal { align: center middle; }
-    #picker-box {
-        width: 54; max-height: 24;
-        border: thick $primary;
-        background: $surface;
-        padding: 1 2;
-    }
-    #picker-title { text-style: bold; margin-bottom: 1; }
-    ListView {
-        height: auto; max-height: 14;
-        border: solid $primary-darken-2;
-    }
-    #picker-cancel { margin-top: 1; width: 100%; }
+    ConfirmActionModal { align: center middle; }
+    ConfirmActionModal > Vertical { width: 64; max-width: 94%; height: auto; border: thick $warning; padding: 1 2; }
+    ConfirmActionModal.danger > Vertical { border: thick $error; }
     """
 
-    def __init__(self, title: str, nodes: list[tuple[int, str, str]]) -> None:
-        super().__init__()
-        # Avoid self._nodes: Textual's Widget uses _nodes internally to track
-        # child widgets, so naming our data attribute the same clobbers it and
-        # causes Textual to try to register our tuples as widgets.
-        self._modal_title = title
-        self._node_data   = nodes
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id="picker-box"):
-            yield Label(self._modal_title, id="picker-title")
-            if self._node_data:
-                yield ListView(
-                    *[
-                        ListItem(Label(f"  {name}   {ip}"), id=f"n-{vid}")
-                        for vid, name, ip in self._node_data
-                    ],
-                    id="node-list",
-                )
-            else:
-                yield Label("[dim]No nodes found[/dim]")
-            yield Button("Cancel", id="picker-cancel", variant="default")
-
-    @on(ListView.Selected)
-    def selected(self, event: ListView.Selected) -> None:
-        vid  = int(event.item.id.split("-", 1)[1])
-        name = next(n for v, n, _ in self._node_data if v == vid)
-        self.dismiss((vid, name))
-
-    @on(Button.Pressed, "#picker-cancel")
-    def cancel(self) -> None:
-        self.dismiss(None)
-
-
-class ConfirmDestroyModal(ModalScreen):
-    DEFAULT_CSS = """
-    ConfirmDestroyModal { align: center middle; }
-    ConfirmDestroyModal > Vertical { width: 64; height: auto; border: thick $error; padding: 1 2; }
-    """
-
-    def __init__(self, target: str) -> None:
-        super().__init__()
+    def __init__(self, target: str, *, destroy: bool = False) -> None:
+        super().__init__(classes="danger" if destroy else "")
         self._target = target
+        self._destroy = destroy
 
     def compose(self) -> ComposeResult:
         with Vertical():
-            yield Label(Text(f"Delete {self._target}? This cannot be undone."))
-            yield Button("Cancel", id="cancel-destroy")
-            yield Button("Delete permanently", id="confirm-destroy", variant="error")
+            question = (f"Delete {self._target}? This cannot be undone." if self._destroy
+                        else f"Reboot {self._target}? Active sessions may disconnect.")
+            yield Label(Text(question))
+            yield Button("Cancel", id="cancel-action")
+            yield Button("Delete permanently" if self._destroy else "Reboot",
+                         id="confirm-action", variant="error" if self._destroy else "warning")
 
-    @on(Button.Pressed, "#cancel-destroy")
+    @on(Button.Pressed, "#cancel-action")
     def cancel(self) -> None:
         self.dismiss(False)
 
-    @on(Button.Pressed, "#confirm-destroy")
+    @on(Button.Pressed, "#confirm-action")
     def confirm(self) -> None:
         self.dismiss(True)
 
 
-class CreateNodeModal(ModalScreen):
+class CreateNodeModal(CancelableModal):
     """Enter a hostname for a new node."""
 
     DEFAULT_CSS = """
     CreateNodeModal { align: center middle; }
     #create-box {
-        width: 54;
+        width: 54; max-width: 94%;
         border: thick $success;
         background: $surface;
         padding: 1 2;
@@ -194,7 +162,7 @@ class DevboxTUI(App):
 
     /* ── sidebar ── */
     #sidebar {
-        width: 20;
+        width: 18;
         height: 100%;
         border-right: solid $primary-darken-2;
         background: $panel;
@@ -207,8 +175,14 @@ class DevboxTUI(App):
         padding: 1 0 0 0;
         height: 2;
     }
-    .sep { color: $primary-darken-2; height: 1; }
-    Button { width: 100%; height: 3; margin: 0; }
+    #sidebar Button { width: 100%; height: 1; min-height: 1; border: none; margin: 0 0 1 0; }
+    #sidebar Button:focus { text-style: bold reverse; }
+    .compact #sidebar Button { margin: 0; }
+    #node-selection { height: 1; padding: 0 1; color: $text-muted; }
+    .compact #top-panels { layout: vertical; height: 60%; }
+    .compact #nodes-panel { width: 100%; height: 1fr; }
+    .compact #image-panel { width: 100%; height: 4; }
+    .compact #image-desc { padding: 0 1; }
 
     /* ── right pane ── */
     #right { width: 1fr; height: 100%; layout: vertical; }
@@ -264,6 +238,9 @@ class DevboxTUI(App):
     """
 
     BINDINGS = [
+        Binding("s",      "ssh_selected", "SSH"),
+        Binding("t",      "terminal_selected", "Console"),
+        Binding("n",      "new_node",  "New VM"),
         Binding("r",      "refresh",   "Refresh"),
         Binding("ctrl+l", "clear_log", "Clear log"),
         Binding("q",      "quit",      "Quit"),
@@ -284,14 +261,13 @@ class DevboxTUI(App):
                 yield Button("Destroy", id="img-destroy", variant="error")
 
                 yield Label("── Nodes ──", classes="sec")
-                yield Button("Create",   id="nd-create",  variant="success")
+                yield Button("Create (N)", id="nd-create",  variant="success")
                 yield Button("Info",     id="nd-info")
-                yield Button("SSH",      id="nd-ssh")
-                yield Button("Terminal", id="nd-terminal")
+                yield Button("SSH (S)",  id="nd-ssh")
+                yield Button("Console (T)", id="nd-terminal")
                 yield Button("Reboot",   id="nd-reboot")
                 yield Button("Destroy",  id="nd-destroy", variant="error")
 
-                yield Label("──────────", classes="sep")
                 yield Button("⟳  Refresh", id="btn-refresh", variant="primary")
 
             # right pane
@@ -301,8 +277,9 @@ class DevboxTUI(App):
 
                     # node table
                     with Vertical(id="nodes-panel"):
-                        yield Label(" Cluster Nodes", id="nodes-panel-title")
-                        yield DataTable(id="nodes-table", cursor_type="row")
+                        yield Label(" Devboxes", id="nodes-panel-title")
+                        yield NodesTable(id="nodes-table", cursor_type="row", zebra_stripes=True)
+                        yield Label("↑/↓ select  ·  Enter SSH", id="node-selection", markup=False)
 
                     # image info
                     with Vertical(id="image-panel"):
@@ -313,16 +290,26 @@ class DevboxTUI(App):
                 # log
                 with Vertical(id="log-panel"):
                     yield Label(" Log", id="log-panel-title")
-                    yield RichLog(id="log", highlight=True, markup=True, wrap=True)
+                    yield RichLog(id="log", highlight=True, markup=True, wrap=True, max_lines=800)
 
         yield Static("", id="statusbar")
         yield Footer()
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
+    @property
+    def _main_screen(self):
+        # Refresh and log callbacks may run while a modal is the active screen.
+        return self.screen_stack[0]
+
     def on_mount(self) -> None:
-        t = self.query_one("#nodes-table", DataTable)
-        t.add_columns("VMID", "Hostname", "IP / Mask", "Node")
+        t = self._main_screen.query_one("#nodes-table", DataTable)
+        t.add_columns("VMID", "Hostname", "IP / Mask", "State")
+        self._rows: list[NodeRow] = []
+        self._refreshing = False
+        self._refresh_queued = False
+        self._checking_selection = False
+        t.focus()
 
         if not _has_cfg():
             self._log(f"[bold red]Config error:[/] {_cfg_error}")
@@ -330,14 +317,17 @@ class DevboxTUI(App):
         else:
             self._refresh_all()
 
+    def on_resize(self, event) -> None:
+        self._main_screen.set_class(event.size.width < 86 or event.size.height < 28, "compact")
+
     # ── UI helpers ────────────────────────────────────────────────────────────
 
     def _log(self, msg) -> None:
-        self.query_one("#log", RichLog).write(msg)
+        self._main_screen.query_one("#log", RichLog).write(msg)
 
     def _status(self, msg: str, err: bool = False) -> None:
         colour = "red" if err else "green"
-        self.query_one("#statusbar", Static).update(f"[{colour}]{msg}[/]")
+        self._main_screen.query_one("#statusbar", Static).update(Text(msg, style=colour))
 
     # ── actions ───────────────────────────────────────────────────────────────
 
@@ -346,50 +336,74 @@ class DevboxTUI(App):
             self._refresh_all()
 
     def action_clear_log(self) -> None:
-        self.query_one("#log", RichLog).clear()
+        self._main_screen.query_one("#log", RichLog).clear()
 
     # ── background refresh ────────────────────────────────────────────────────
 
+    def _selected(self):
+        index = self._main_screen.query_one("#nodes-table", DataTable).cursor_row
+        return self._rows[index] if 0 <= index < len(self._rows) else None
+
+    def _apply_rows(self, rows: list[NodeRow], update_status: bool) -> None:
+        previous = self._selected()
+        if rows != self._rows:
+            table = self._main_screen.query_one("#nodes-table", DataTable)
+            self._rows = rows
+            table.clear()
+            for row in rows:
+                colour = {"running": "green", "stopped": "yellow"}.get(row.state, "dim")
+                table.add_row(str(row.vmid), Text(row.name), row.address, Text(row.state, style=colour),
+                              key=str(row.vmid))
+            if previous:
+                table.move_cursor(row=next((i for i, row in enumerate(rows) if row.vmid == previous.vmid), 0),
+                                  animate=False)
+        self._update_selection()
+        if update_status:
+            self._status(f"Ready · {len(rows)} VM{'s' if len(rows) != 1 else ''}")
+
+    @on(DataTable.RowHighlighted, "#nodes-table")
+    def _update_selection(self) -> None:
+        row = self._selected()
+        label = f"{row.name} (VMID {row.vmid}) · Enter SSH" if row else "No VMs · N to create"
+        self._main_screen.query_one("#node-selection", Label).update(label)
+
     def _refresh_all(self, update_status: bool = True) -> None:
-        self._refresh_table(update_status)
-        self._refresh_image()
+        if self._refreshing:
+            # Ignore repeated manual requests; a VM operation merits one follow-up.
+            self._refresh_queued |= not update_status
+            return
+        self._refreshing = True
+        if update_status:
+            self._status("Refreshing…")
+        self._refresh_snapshot(update_status)
 
     @work(thread=True)
-    def _refresh_table(self, update_status: bool) -> None:
-        if update_status:
-            self.call_from_thread(self._status, "Refreshing…")
+    def _refresh_snapshot(self, update_status: bool) -> None:
         try:
-            rows = _node_rows()
+            resources = cluster_vms()
+            self.call_from_thread(self._apply_rows, _node_rows(resources), update_status)
+            try:
+                desc, store = _image_info(resources)
+            except RuntimeError as exc:
+                desc, store = "Cannot read template", ""
+                self.call_from_thread(self._log, Text(str(exc), style="red"))
+            self.call_from_thread(self._apply_image, desc, store)
         except RuntimeError as exc:
             self.call_from_thread(self._log, Text(f"Could not refresh nodes: {exc}", style="red"))
             if update_status:
-                self.call_from_thread(self._status, "Node refresh failed", True)
-            return
+                self.call_from_thread(self._status, "Refresh failed · showing last results", True)
+        finally:
+            self.call_from_thread(self._refresh_finished)
 
-        def _apply():
-            t = self.query_one("#nodes-table", DataTable)
-            t.clear()
-            for row in rows:
-                t.add_row(*row)
-            n = len(rows)
-            if update_status:
-                self._status(f"Ready — {n} node{'s' if n != 1 else ''}")
+    def _apply_image(self, desc: str, store: str) -> None:
+        self._main_screen.query_one("#image-desc", Label).update(Text(desc.strip() or "No image"))
+        self._main_screen.query_one("#image-store", Label).update(Text(store))
 
-        self.call_from_thread(_apply)
-
-    @work(thread=True)
-    def _refresh_image(self) -> None:
-        try:
-            desc, store = _image_info()
-        except RuntimeError as exc:
-            desc, store = "Cannot read managed template", ""
-            self.call_from_thread(self._log, Text(str(exc), style="red"))
-
-        def _apply():
-            self.query_one("#image-desc",  Label).update(desc  or "[dim]no image[/dim]")
-            self.query_one("#image-store", Label).update(store or "")
-
-        self.call_from_thread(_apply)
+    def _refresh_finished(self) -> None:
+        self._refreshing = False
+        if self._refresh_queued:
+            self._refresh_queued = False
+            self._refresh_all(False)
 
     # ── subprocess runner (non-interactive) ───────────────────────────────────
 
@@ -401,7 +415,7 @@ class DevboxTUI(App):
         self.call_from_thread(self._status, f"Running:  {label}")
 
         cmd = [sys.executable, os.path.join(_root, 'devbox.py')] + args
-        env = {**os.environ, 'FORCE_COLOR': '1'}
+        env = {**os.environ, 'FORCE_COLOR': '1', 'PYTHONUNBUFFERED': '1'}
 
         try:
             proc = subprocess.Popen(
@@ -431,7 +445,7 @@ class DevboxTUI(App):
             self.call_from_thread(self._status, "Process error", True)
 
         # refresh status panels after any state-changing operation
-        if len(args) > 1 and args[1] in ('create', 'destroy'):
+        if len(args) > 1 and args[1] in ('create', 'destroy', 'reboot'):
             self.call_from_thread(self._refresh_all, False)
 
     # ── interactive runner (SSH / terminal — suspends TUI) ────────────────────
@@ -450,6 +464,7 @@ class DevboxTUI(App):
             with self.suspend():
                 result = subprocess.run(cmd, cwd=_root)
             rc = result.returncode
+            self.call_from_thread(self._status, f"Session ended: {label}", rc != 0)
             if rc == 0:
                 self.call_from_thread(self._log, f"[green]Session ended:[/] {label}")
             else:
@@ -491,7 +506,7 @@ class DevboxTUI(App):
             self._log(Text(str(exc), style="red"))
             return
         label = f"{current.get('name', 'template')} (VMID {_cfg.dev_id})"
-        if await self.push_screen_wait(ConfirmDestroyModal(label)):
+        if await self.push_screen_wait(ConfirmActionModal(label, destroy=True)):
             self._run(['image', 'destroy', '--vmid', str(_cfg.dev_id)])
 
     @on(Button.Pressed, "#nd-info")
@@ -502,7 +517,11 @@ class DevboxTUI(App):
 
     @on(Button.Pressed, "#nd-create")
     def h_nd_create(self) -> None:
-        self._flow_create()
+        self.action_new_node()
+
+    def action_new_node(self) -> None:
+        if _has_cfg():
+            self._flow_create()
 
     @work
     async def _flow_create(self) -> None:
@@ -511,81 +530,54 @@ class DevboxTUI(App):
             self._run(['nodes', 'create', hostname])
 
     @on(Button.Pressed, "#nd-ssh")
-    def h_nd_ssh(self) -> None:
-        self._flow_ssh()
-
-    @work
-    async def _flow_ssh(self) -> None:
-        try:
-            nodes = await asyncio.to_thread(_node_list)
-        except RuntimeError as exc:
-            self._log(Text(str(exc), style="red"))
-            return
-        if not nodes:
-            self._log("[yellow]No nodes available[/]")
-            return
-        selected = await self.push_screen_wait(NodePickerModal("SSH to node", nodes))
-        if selected:
-            vmid, hostname = selected
-            self._run_interactive(['nodes', 'ssh', hostname])
+    def action_ssh_selected(self) -> None:
+        self._start_selected("ssh")
 
     @on(Button.Pressed, "#nd-terminal")
-    def h_nd_terminal(self) -> None:
-        self._flow_terminal()
-
-    @work
-    async def _flow_terminal(self) -> None:
-        try:
-            nodes = await asyncio.to_thread(_node_list)
-        except RuntimeError as exc:
-            self._log(Text(str(exc), style="red"))
-            return
-        if not nodes:
-            self._log("[yellow]No nodes available[/]")
-            return
-        selected = await self.push_screen_wait(NodePickerModal("Open terminal on node", nodes))
-        if selected:
-            vmid, hostname = selected
-            self._run_interactive(['nodes', 'terminal', hostname])
+    def action_terminal_selected(self) -> None:
+        self._start_selected("terminal")
 
     @on(Button.Pressed, "#nd-reboot")
     def h_nd_reboot(self) -> None:
-        self._flow_reboot()
-
-    @work
-    async def _flow_reboot(self) -> None:
-        try:
-            nodes = await asyncio.to_thread(_node_list)
-        except RuntimeError as exc:
-            self._log(Text(str(exc), style="red"))
-            return
-        if not nodes:
-            self._log("[yellow]No nodes available[/]")
-            return
-        selected = await self.push_screen_wait(NodePickerModal("Reboot node", nodes))
-        if selected:
-            vmid, hostname = selected
-            self._run(['nodes', 'reboot', hostname])
+        self._start_selected("reboot")
 
     @on(Button.Pressed, "#nd-destroy")
     def h_nd_destroy(self) -> None:
-        self._flow_destroy()
+        self._start_selected("destroy")
+
+    def _start_selected(self, command: str) -> None:
+        if not _has_cfg() or self._checking_selection:
+            return
+        row = self._selected()
+        if not row or not row.name:
+            self._status("Select a VM first", err=True)
+            return
+        self._checking_selection = True
+        self._flow_selected(command, row)
 
     @work
-    async def _flow_destroy(self) -> None:
+    async def _flow_selected(self, command: str, row: NodeRow) -> None:
         try:
-            nodes = await asyncio.to_thread(_node_list)
+            if command in ("reboot", "destroy"):
+                label = f"{row.name} (VMID {row.vmid})"
+                if not await self.push_screen_wait(ConfirmActionModal(label, destroy=command == "destroy")):
+                    return
+                if command == "destroy":
+                    self._run(['nodes', command, row.name, '--vmid', str(row.vmid)])
+                    return
+            # Refresh the identity of just the selected VM, not the whole list.
+            self._status(f"Checking {row.name}…")
+            await asyncio.to_thread(require_owned, _cfg, row.vmid, name=row.name)
+            if command in ("ssh", "terminal"):
+                self._status(f"Opening {command} to {row.name}…")
+                self._run_interactive(['nodes', command, row.name])
+            else:
+                self._run(['nodes', command, row.name])
         except RuntimeError as exc:
             self._log(Text(str(exc), style="red"))
-            return
-        if not nodes:
-            self._log("[yellow]No nodes available[/]")
-            return
-        selected = await self.push_screen_wait(NodePickerModal("Destroy node", nodes))
-        if selected:
-            vmid, hostname = selected
-            if await self.push_screen_wait(ConfirmDestroyModal(f"{hostname} (VMID {vmid})")):
-                self._run(['nodes', 'destroy', hostname, '--vmid', str(vmid)])
+            self._status(f"Could not open {command} for {row.name}", err=True)
+        finally:
+            self._checking_selection = False
 
     @on(Button.Pressed, "#btn-refresh")
     def h_refresh(self) -> None:
