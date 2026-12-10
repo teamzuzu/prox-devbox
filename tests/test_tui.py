@@ -126,6 +126,42 @@ class TUIWorkflow(unittest.IsolatedAsyncioTestCase):
                 unblock.set()
             await app.workers.wait_for_complete()
 
+    async def test_refresh_updates_main_screen_while_create_dialog_is_open(self):
+        app = DevboxTUI()
+        async with app.run_test() as pilot:
+            await app.workers.wait_for_complete()
+            await pilot.press("down")
+            started = threading.Event()
+            release = threading.Event()
+
+            def blocked_refresh():
+                started.set()
+                release.wait(4)
+                return [guest(601, "new"), *self.resources]
+
+            self.cluster.side_effect = blocked_refresh
+            try:
+                await pilot.press("r")
+                self.assertTrue(started.is_set())
+                await pilot.press("n")
+                self.assertIsInstance(app.screen, CreateNodeModal)
+                await pilot.press("b", "o", "x")
+                release.set()
+                for _ in range(50):
+                    if not app._refreshing:
+                        break
+                    await pilot.pause(0.02)
+                self.assertFalse(app._refreshing)
+                self.assertIsInstance(app.screen, CreateNodeModal)
+                self.assertEqual(app.screen.query_one(Input).value, "box")
+                main = app.screen_stack[0]
+                self.assertEqual(main.query_one("#nodes-table", DataTable).row_count, 3)
+                self.assertEqual(app._selected().vmid, 603)
+                await pilot.press("escape")
+                self.assertIs(app.screen, main)
+            finally:
+                release.set()
+
     async def test_small_terminal_has_visible_buttons_and_escape_cancels_create(self):
         app = DevboxTUI()
         async with app.run_test(size=(80, 24)) as pilot:

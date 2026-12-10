@@ -297,8 +297,13 @@ class DevboxTUI(App):
 
     # ── lifecycle ─────────────────────────────────────────────────────────────
 
+    @property
+    def _main_screen(self):
+        # Refresh and log callbacks may run while a modal is the active screen.
+        return self.screen_stack[0]
+
     def on_mount(self) -> None:
-        t = self.query_one("#nodes-table", DataTable)
+        t = self._main_screen.query_one("#nodes-table", DataTable)
         t.add_columns("VMID", "Hostname", "IP / Mask", "State")
         self._rows: list[NodeRow] = []
         self._refreshing = False
@@ -313,16 +318,16 @@ class DevboxTUI(App):
             self._refresh_all()
 
     def on_resize(self, event) -> None:
-        self.screen_stack[0].set_class(event.size.width < 86 or event.size.height < 28, "compact")
+        self._main_screen.set_class(event.size.width < 86 or event.size.height < 28, "compact")
 
     # ── UI helpers ────────────────────────────────────────────────────────────
 
     def _log(self, msg) -> None:
-        self.query_one("#log", RichLog).write(msg)
+        self._main_screen.query_one("#log", RichLog).write(msg)
 
     def _status(self, msg: str, err: bool = False) -> None:
         colour = "red" if err else "green"
-        self.query_one("#statusbar", Static).update(Text(msg, style=colour))
+        self._main_screen.query_one("#statusbar", Static).update(Text(msg, style=colour))
 
     # ── actions ───────────────────────────────────────────────────────────────
 
@@ -331,18 +336,18 @@ class DevboxTUI(App):
             self._refresh_all()
 
     def action_clear_log(self) -> None:
-        self.query_one("#log", RichLog).clear()
+        self._main_screen.query_one("#log", RichLog).clear()
 
     # ── background refresh ────────────────────────────────────────────────────
 
     def _selected(self):
-        index = self.query_one("#nodes-table", DataTable).cursor_row
+        index = self._main_screen.query_one("#nodes-table", DataTable).cursor_row
         return self._rows[index] if 0 <= index < len(self._rows) else None
 
     def _apply_rows(self, rows: list[NodeRow], update_status: bool) -> None:
         previous = self._selected()
         if rows != self._rows:
-            table = self.query_one("#nodes-table", DataTable)
+            table = self._main_screen.query_one("#nodes-table", DataTable)
             self._rows = rows
             table.clear()
             for row in rows:
@@ -360,7 +365,7 @@ class DevboxTUI(App):
     def _update_selection(self) -> None:
         row = self._selected()
         label = f"{row.name} (VMID {row.vmid}) · Enter SSH" if row else "No VMs · N to create"
-        self.query_one("#node-selection", Label).update(label)
+        self._main_screen.query_one("#node-selection", Label).update(label)
 
     def _refresh_all(self, update_status: bool = True) -> None:
         if self._refreshing:
@@ -391,8 +396,8 @@ class DevboxTUI(App):
             self.call_from_thread(self._refresh_finished)
 
     def _apply_image(self, desc: str, store: str) -> None:
-        self.query_one("#image-desc", Label).update(Text(desc.strip() or "No image"))
-        self.query_one("#image-store", Label).update(Text(store))
+        self._main_screen.query_one("#image-desc", Label).update(Text(desc.strip() or "No image"))
+        self._main_screen.query_one("#image-store", Label).update(Text(store))
 
     def _refresh_finished(self) -> None:
         self._refreshing = False
