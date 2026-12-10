@@ -164,7 +164,38 @@ class DevboxCLI(unittest.TestCase):
     download.assert_not_called()
 
   def test_unimplemented_image_update_is_rejected(self):
-    self.assertEqual(self.cli('image', 'update')[0], 2)
+    code, message = self.cli('image', 'update')
+    self.assertEqual(code, 1)
+    self.assertIn('image update is not implemented; no changes made.', message)
+    self.assertEqual(self.calls, [])
+
+  def test_original_human_readable_menus_and_hint(self):
+    self.assertEqual(self.cli(), (0, 'devbox:usage: [verb] [command]\nverbs:\n- config\n- image\n- nodes\n'))
+    self.assertEqual(self.cli('image'), (0, 'devbox:image: [command]\ncommands:\n'
+                     '- info\n- create\n- update\n- destroy\n'))
+    self.assertEqual(self.cli('nodes'), (0, 'devbox:nodes: [command]\ncommands:\n'
+                     '- info\n- create [hostname]\n- destroy [hostname]\n'
+                     '- terminal [hostname]\n- ssh [hostname]\n- reboot [hostname]\n'))
+    self.assertEqual(self.cli('nodes', 'ssh'), (0, 'devbox:nodes: ssh [hostname]\n'))
+    self.assertEqual(self.cli('nodes', 'ssh', '--help'), self.cli('nodes', 'ssh'))
+    self.assertEqual(self.cli('nodes', '--help'), self.cli('nodes'))
+    self.assertEqual(self.calls, [])
+
+  def test_info_lists_untagged_legacy_nodes_without_modifying_them(self):
+    self.owned_template()
+    self.add_node(managed=False)
+    code, message = self.cli('nodes', 'info')
+    self.assertEqual(code, 0)
+    self.assertEqual(message, (f'{self.vmid}:[{self.cfg.node}]-example: '
+                               f'{self.cfg.vmip(self.vmid)}/{self.cfg.network_mask}\n'))
+    self.assertNotIn('tags', self.vms[self.vmid])
+    self.assertEqual(self.calls, [])
+
+  def test_destroy_flag_without_hostname_does_not_modify_any_vm(self):
+    self.add_node()
+    self.assertEqual(self.cli('nodes', 'destroy', '--vmid', str(self.vmid))[0], 1)
+    self.assertIn(self.vmid, self.vms)
+    self.assertEqual(self.calls, [])
 
 
 if __name__ == '__main__':

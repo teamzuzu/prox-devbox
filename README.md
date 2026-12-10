@@ -153,7 +153,7 @@ python3 devbox.py <verb> <command> [hostname]
 
 ### Adopting VMs from an older installation
 
-Existing VMs are no longer considered managed merely because their VMIDs match the configured range. Verify that the VMIDs belong to this installation in Proxmox before adopting them:
+Read-only `nodes info` still lists local VMs in the configured range, including untagged VMs. Listing a VM does not give devbox permission to manage it. Verify that the VMIDs belong to this installation before adopting them:
 
     python3 devbox.py image adopt
     python3 devbox.py nodes adopt 601
