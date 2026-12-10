@@ -27,7 +27,8 @@ class DevboxCLI(unittest.TestCase):
                     patch.object(devbox, 'load_settings', return_value=self.cfg),
                     patch('devbox_config.pvesh_get', side_effect=self.pvesh_get),
                     patch('devbox_proxmox.pve_run', side_effect=self.qm),
-                    patch('verb_nodes.pve_run', side_effect=self.qm)):
+                    patch('verb_nodes.pve_run', side_effect=self.qm),
+                    patch('verb_image.pve_run', side_effect=self.image_command)):
       patcher.start()
       self.addCleanup(patcher.stop)
 
@@ -84,6 +85,23 @@ class DevboxCLI(unittest.TestCase):
     if command == 'destroy':
       del self.vms[vmid]
     return ''
+
+  def image_command(self, args, **kwargs):
+    if args[0] == 'virt-customize':
+      self.calls.append(('virt-customize', None, []))
+      if self.fail == 'virt-customize':
+        raise RuntimeError('mock customisation failure')
+      return ''
+    result = self.qm(args, **kwargs)
+    _, command, vmid, *rest = args
+    if command == 'create':
+      self.vms[vmid] = dict(
+        name=rest[rest.index('--name') + 1], tags=rest[rest.index('--tags') + 1],
+        description=rest[rest.index('--description') + 1], digest='new',
+      )
+    if command == 'template':
+      self.vms[vmid]['template'] = 1
+    return result
 
   def cli(self, *args):
     output = StringIO()
@@ -154,14 +172,86 @@ class DevboxCLI(unittest.TestCase):
     with patch('verb_nodes.subprocess.run', return_value=Namespace(returncode=self.ssh_rc)):
       self.assertEqual(self.cli('nodes', 'ssh', 'example')[0], 255)
 
-  def test_existing_image_is_never_replaced_by_create(self):
-    self.owned_template()
+  def test_image_create_never_replaces_a_regular_vm(self):
+    self.vms[self.base] = {'name': 'important'}
     with patch('verb_image.download_image') as download:
       code, message = self.cli('image', 'create')
     self.assertEqual(code, 1)
-    self.assertIn('does not replace existing VMs', message)
+    self.assertIn('regular VM', message)
     self.assertEqual(self.calls, [])
     download.assert_not_called()
+
+  def test_image_create_never_replaces_an_unrelated_template(self):
+    self.owned_template()
+    self.vms[self.base].update(name='other-template', tags='')
+    with patch('verb_image.download_image') as download:
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 1)
+    self.assertIn('not a recognised devbox template', message)
+    self.assertEqual(self.calls, [])
+    download.assert_not_called()
+
+  def test_image_create_refreshes_untagged_original_at_same_id(self):
+    self.owned_template()
+    self.vms[self.base].update(tags='', description='devbox 2026-12-01 14:33:22.713539\n')
+    with patch('verb_image.download_image') as download:
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 0, message)
+    download.assert_called_once()
+    self.assertEqual([call[0] for call in self.calls],
+                     ['virt-customize', 'destroy', 'create', 'set', 'template'])
+    self.assertTrue(all(call[1] == self.base for call in self.calls[1:]))
+    self.assertEqual(self.vms[self.base]['template'], 1)
+    self.assertEqual(self.vms[self.base]['tags'], self.cfg.ownership_tag(template=True))
+
+  def test_image_create_on_free_id_does_not_destroy_anything(self):
+    with patch('verb_image.download_image'):
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 0, message)
+    self.assertEqual([call[0] for call in self.calls], ['virt-customize', 'create', 'set', 'template'])
+
+  def test_image_refresh_stops_if_proxmox_refuses_destroy(self):
+    self.owned_template()
+    with patch('verb_image.download_image'), patch('verb_image.pve_run', wraps=self.image_command) as pve:
+      def reject_destroy(args, **kwargs):
+        if args[:2] == ['qm', 'destroy']:
+          raise RuntimeError('base volume is still in use by linked clone')
+        return self.image_command(args, **kwargs)
+      pve.side_effect = reject_destroy
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 1)
+    self.assertIn('linked clone', message)
+    self.assertEqual([call[0] for call in self.calls], ['virt-customize'])
+    self.assertEqual(self.vms[self.base]['digest'], '1234')
+
+  def test_image_refresh_does_not_touch_template_when_customisation_fails(self):
+    self.owned_template()
+    self.fail = 'virt-customize'
+    with patch('verb_image.download_image'):
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 1)
+    self.assertIn('mock customisation failure', message)
+    self.assertEqual([call[0] for call in self.calls], ['virt-customize'])
+    self.assertEqual(self.vms[self.base]['digest'], '1234')
+
+  def test_image_refresh_rechecks_template_after_preparation(self):
+    self.owned_template()
+    def change_template(*_):
+      self.vms[self.base]['digest'] = 'changed'
+    with patch('verb_image.download_image', side_effect=change_template):
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 1)
+    self.assertIn('changed during image preparation', message)
+    self.assertEqual([call[0] for call in self.calls], ['virt-customize'])
+    self.assertEqual(self.vms[self.base]['digest'], 'changed')
+
+  def test_image_refresh_reports_if_replacement_fails_after_removal(self):
+    self.owned_template()
+    self.fail = 'create'
+    with patch('verb_image.download_image'):
+      code, message = self.cli('image', 'create')
+    self.assertEqual(code, 1)
+    self.assertIn('was removed but its replacement could not be created', message)
 
   def test_unimplemented_image_update_is_rejected(self):
     code, message = self.cli('image', 'update')
